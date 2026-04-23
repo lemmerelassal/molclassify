@@ -440,28 +440,45 @@ func classify(m *Molecule) ClassificationResult {
 	addR := func(s string) { reasons = append(reasons, s) }
 
 	// ── Nucleotide / Nucleoside ──────────────────────────────────────────
-	// Purine base: fused bicyclic N-ring (5+6), N>=3; Pyrimidine: 6-membered with N>=2
-	// Sugar: O-containing 5-membered ring (ribose/deoxyribose)
-	hasPurine := (ring5 >= 1 && ring6 >= 1 && N >= 4) ||
-		(ring5 >= 1 && ring6 >= 1 && N >= 3 && fg.AromaticN >= 2)
-	hasPyrimidine := ring6 >= 1 && N >= 2 && fg.AromaticN >= 1
+	// Purine base: fused 5+6 bicyclic rings with ≥4 N (adenine=5N, guanine=5N).
+	// Pyrimidine base: single 6-membered ring with exactly 2 aromatic N, small MW.
+	// We require the molecule to look like *just* a base — no long chains, no halogens.
+	ec2 := m.elementCounts() // local alias
+	hal2 := ec2["F"] + ec2["Cl"] + ec2["Br"] + ec2["I"]
+	hasPurine := ring5 >= 1 && ring6 >= 1 && N >= 4 && hal2 == 0 && C <= 12 && S == 0
+	hasPyrimidine := ring6 >= 1 && ring5 == 0 && N >= 2 && fg.AromaticN >= 2 &&
+		hal2 == 0 && C <= 10 && S == 0
 	hasRibose := oRing5 >= 1 && O >= 3 // O-containing 5-ring (furanose sugar)
 	hasPhosphate := P >= 1
 	hasNBase := hasPurine || hasPyrimidine
 
 	// Standalone nucleobase (no sugar, no phosphate)
-	isNucleobase := hasNBase && oRing5 == 0 && P == 0 && N >= 2 && C >= 4
+	// Requires at least one free NH2/NH (fg.Amine>=1) or carbonyl on ring (fg.Carbonyl>=1)
+	// to distinguish from N-methylated drug scaffolds like caffeine.
+	hasNHorCarbonyl := fg.Amine >= 1 || fg.Carbonyl >= 1
+	isNucleobase := hasNBase && oRing5 == 0 && P == 0 && N >= 2 && C >= 4 && hasNHorCarbonyl
 	if isNucleobase {
-		sub := "Pyrimidine base (Cytosine/Uracil/Thymine)"
-		if hasPurine {
-			sub = "Purine base (Adenine/Guanine)"
-		}
-		addR(fmt.Sprintf("Heterocyclic N-base ring, no sugar, no phosphate (N=%d, rings5=%d,6=%d)", N, ring5, ring6))
-		return ClassificationResult{
-			PrimaryClass: "Nucleobase",
-			Subclass:     sub,
-			Confidence:   "High",
-			Reasoning:    reasons,
+		// Extra check: if the molecule has N-methyl or N-alkyl substituents (no free NH2)
+		// and a purine-like scaffold, it is more likely a methylxanthine drug (e.g. caffeine,
+		// theophylline) than a true nucleobase. True nucleobases always have at least one NH.
+		hasFreeNH := fg.Amine >= 1
+		// True nucleobases (adenine, guanine, cytosine, uracil) always have at least
+		// one free NH or NH2 group. N-methylated heterocycles (caffeine, theophylline,
+		// theobromine) have no free NH — they are drugs, not nucleobases.
+		if !hasFreeNH {
+			// Fall through to drug classification
+		} else {
+			sub := "Pyrimidine base (Cytosine/Uracil/Thymine)"
+			if hasPurine {
+				sub = "Purine base (Adenine/Guanine)"
+			}
+			addR(fmt.Sprintf("Heterocyclic N-base ring, no sugar, no phosphate (N=%d, rings5=%d,6=%d)", N, ring5, ring6))
+			return ClassificationResult{
+				PrimaryClass: "Nucleobase",
+				Subclass:     sub,
+				Confidence:   "High",
+				Reasoning:    reasons,
+			}
 		}
 	}
 
@@ -542,12 +559,13 @@ func classify(m *Molecule) ClassificationResult {
 		isLipid = true
 		lipidSub = "Phospholipid"
 		addR(fmt.Sprintf("Phosphate group + long chain, C=%d P=%d", C, P))
-	} else if C >= 8 && O <= 4 && N == 0 && P == 0 {
-		longChain := hasLongCarbonChain(m, adj, 6)
+	} else if C >= 8 && O <= 4 && N == 0 && P == 0 && (ring5+ring6) == 0 {
+		// Only classify as lipid if there are NO aromatic rings
+		longChain := hasLongCarbonChain(m, adj, 7)
 		if longChain && fg.Carboxyl >= 1 {
 			isLipid = true
 			lipidSub = "Fatty Acid"
-			addR(fmt.Sprintf("Long carbon chain (C=%d) with carboxyl group", C))
+			addR(fmt.Sprintf("Long carbon chain (C=%d) with carboxyl group, no rings", C))
 		} else if longChain && fg.Ester() >= 1 {
 			isLipid = true
 			lipidSub = "Ester Lipid"
@@ -591,7 +609,10 @@ func classify(m *Molecule) ClassificationResult {
 	}
 
 	// ── Peptide / Small Peptide ───────────────────────────────────────────
-	if fg.AmideBond >= 2 && N >= 2 && C >= 6 {
+	// Peptide amide bonds are exocyclic (not embedded in aromatic rings).
+	// Exclude ring-rich scaffolds to avoid misclassifying xanthines, lactams, etc.
+	linearAmide := fg.AmideBond >= 2 && (fg.AmideBond > ring5+ring6)
+	if linearAmide && N >= 2 && C >= 6 && ring6 == 0 {
 		addR(fmt.Sprintf("Multiple amide bonds (%d), N=%d — peptide backbone", fg.AmideBond, N))
 		sub := "Peptide"
 		if fg.AmideBond >= 5 {
@@ -611,6 +632,20 @@ func classify(m *Molecule) ClassificationResult {
 		return ClassificationResult{
 			PrimaryClass: "Coenzyme / Cofactor",
 			Subclass:     "Adenine-containing coenzyme (e.g. NAD, FAD, CoA)",
+			Confidence:   "Medium",
+			Reasoning:    reasons,
+		}
+	}
+
+	// ── Drug / Pharmaceutical ────────────────────────────────────────────
+	// Applied after strict biomolecule classes; before generic aromatic/fallback.
+	if drugSub, drugReasoning, isDrug := classifyDrug(m, C, H, N, O, S, P, fg, ring5, ring6); isDrug {
+		for _, r := range drugReasoning {
+			addR(r)
+		}
+		return ClassificationResult{
+			PrimaryClass: "Drug / Pharmaceutical",
+			Subclass:     drugSub,
 			Confidence:   "Medium",
 			Reasoning:    reasons,
 		}
@@ -659,6 +694,7 @@ func classify(m *Molecule) ClassificationResult {
 		}
 	}
 
+
 	// ── Fallback ──────────────────────────────────────────────────────────
 	addR(fmt.Sprintf("No strong classification pattern matched. C=%d H=%d(est) O=%d N=%d P=%d S=%d rings(5=%d,6=%d,oRing5=%d,oRing6=%d)",
 		C, H, O, N, P, S, ring5, ring6, oRing5, oRing6))
@@ -668,6 +704,233 @@ func classify(m *Molecule) ClassificationResult {
 		Confidence:   "Low",
 		Reasoning:    reasons,
 	}
+}
+
+
+// ─── Drug classification ─────────────────────────────────────────────────────
+
+// classifyDrug applies Lipinski's Rule of Five, Veber's rules, and structural
+// pharmacophore patterns to assess whether a molecule is drug-like and, if so,
+// which pharmacological class it most resembles.
+//
+// Returns (subclass, reasons, isDrug).
+func classifyDrug(m *Molecule, C, H, N, O, S, P int, fg FuncGroups, ring5, ring6 int) (string, []string, bool) {
+	var reasons []string
+	addR := func(s string) { reasons = append(reasons, s) }
+
+	// ── Molecular weight estimate ─────────────────────────────────────────
+	// Using average atomic masses (no explicit isotopes needed).
+	mw := float64(C)*12.011 + float64(H)*1.008 + float64(N)*14.007 +
+		float64(O)*15.999 + float64(S)*32.06 + float64(P)*30.974
+	for _, a := range m.Atoms {
+		switch a.Symbol {
+		case "F":
+			mw += 19.00
+		case "Cl":
+			mw += 35.45
+		case "Br":
+			mw += 79.90
+		case "I":
+			mw += 126.90
+		}
+	}
+
+	// ── Lipinski's Rule of Five ───────────────────────────────────────────
+	// MW ≤ 500, HBD ≤ 5, HBA ≤ 10, logP estimate ≤ 5
+	hbd := fg.Hydroxyl + fg.Amine             // H-bond donors: OH + NH
+	hba := O + N                               // H-bond acceptors: O and N atoms
+	logPest := lipoLogP(m, C, N, O, S, ring5, ring6) // rough Wildman-Crippen estimate
+
+	ro5Violations := 0
+	if mw > 500 { ro5Violations++ }
+	if hbd > 5  { ro5Violations++ }
+	if hba > 10 { ro5Violations++ }
+	if logPest > 5 { ro5Violations++ }
+
+	// ── Veber's rules (oral bioavailability) ─────────────────────────────
+	// Rotatable bonds ≤ 10, TPSA estimate ≤ 140 Å²
+	rotBonds := countRotatableBonds(m)
+	tpsa := estimateTPSA(N, O, fg)
+	veberOK := rotBonds <= 10 && tpsa <= 140
+
+	// Drug-likeness gating: must pass Ro5 (≤1 violation) or be a known
+	// drug scaffold type, AND must be an organic molecule of reasonable size.
+	if C < 4 || mw < 100 {
+		return "", nil, false // too small to be a drug
+	}
+
+	// ── Known drug scaffold detection ────────────────────────────────────
+	ec := m.elementCounts()
+	hal := ec["F"] + ec["Cl"] + ec["Br"] + ec["I"] // halogens common in drugs
+
+	subclass := ""
+	scaffoldMatched := false
+
+	// β-Lactam antibiotics: 4-membered N-containing ring fused to 5 or 6-ring
+	if ring5 >= 1 && N >= 1 && S >= 1 && fg.AmideBond >= 1 && mw < 600 {
+		subclass = "Beta-Lactam Antibiotic (Penicillin/Cephalosporin-like)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Beta-lactam scaffold: ring5+N+S+amide, MW=%.0f", mw))
+	}
+
+	// Fluoroquinolone antibiotics: bicyclic with F, N, carboxyl
+	if !scaffoldMatched && ring6 >= 2 && hal >= 1 && ec["F"] >= 1 && N >= 1 && fg.Carboxyl >= 1 {
+		subclass = "Fluoroquinolone Antibiotic"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Fluoroquinolone scaffold: bicyclic+F+N+COOH, MW=%.0f", mw))
+	}
+
+	// Statins: HMG-CoA reductase inhibitors — large, have lactone or hydroxy-acid, no N typically
+	if !scaffoldMatched && ring6 >= 1 && C >= 18 && O >= 4 && N == 0 && mw >= 390 && mw <= 560 {
+		subclass = "Statin (HMG-CoA Reductase Inhibitor)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Statin-like: large ring+O-rich+no N, MW=%.0f", mw))
+	}
+
+	// Benzodiazepines: 7-membered ring fused with benzene, N>=2
+	if !scaffoldMatched && ring6 >= 1 && N >= 2 && C >= 12 && hal >= 1 && mw >= 200 && mw <= 450 {
+		subclass = "Benzodiazepine (Anxiolytic/Sedative)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Benzodiazepine-like: aromatic+N2+halogen, MW=%.0f", mw))
+	}
+
+	// NSAIDs: carboxyl or ester + aromatic, no N, medium MW
+	if !scaffoldMatched && (fg.Carboxyl >= 1 || fg.Ester() >= 1) &&
+		(ring6 >= 1 || ring5 >= 1) && N == 0 && mw >= 150 && mw <= 450 {
+		subclass = "NSAID / Analgesic (COX inhibitor-like)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("NSAID-like: aromatic+carboxyl/ester, no N, MW=%.0f", mw))
+	}
+
+	// ACE inhibitors / antihypertensives: N + carboxyl + medium MW, no big rings
+	if !scaffoldMatched && N >= 1 && fg.Carboxyl >= 1 && ring5+ring6 <= 2 && mw >= 200 && mw <= 500 {
+		subclass = "ACE Inhibitor / Antihypertensive"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("ACE inhibitor-like: N+COOH+small ring system, MW=%.0f", mw))
+	}
+
+	// Antivirals / Kinase inhibitors: N-rich heterocyclic, moderate MW
+	if !scaffoldMatched && N >= 3 && (ring5 >= 1 || ring6 >= 2) && mw >= 250 && mw <= 600 {
+		subclass = "Antiviral / Kinase Inhibitor (N-heterocycle)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("N-rich heterocycle: N=%d, rings, MW=%.0f", N, mw))
+	}
+
+	// Methylxanthines: bicyclic N-heterocycle with only C-substituted N (no NH),
+	// two carbonyls, moderate MW — caffeine, theophylline, theobromine
+	if !scaffoldMatched && (ring5+ring6) >= 2 && N >= 3 && fg.Amine == 0 &&
+		fg.Carbonyl >= 2 && hal == 0 && mw >= 150 && mw <= 350 {
+		subclass = "Methylxanthine (CNS Stimulant)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Methylxanthine scaffold: bicyclic+N-methyl+2×carbonyl, MW=%.0f", mw))
+	}
+
+	// Antidepressants / CNS drugs: N-amine + aromatic, moderate MW, few H-bond donors
+	if !scaffoldMatched && fg.Amine >= 1 && (ring5 >= 1 || ring6 >= 1) &&
+		hbd <= 2 && mw >= 150 && mw <= 450 {
+		subclass = "CNS Drug / Antidepressant (Amine + aromatic)"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("CNS drug-like: amine+ring, HBD=%d, MW=%.0f", hbd, mw))
+	}
+
+	// Halogenated drug (if not yet matched but has halogen + ring)
+	if !scaffoldMatched && hal >= 1 && (ring5 >= 1 || ring6 >= 1) && mw >= 150 && mw <= 600 {
+		subclass = "Halogenated Drug Candidate"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Halogen(s) (%dF/%dCl/%dBr/%dI) + ring, MW=%.0f",
+			ec["F"], ec["Cl"], ec["Br"], ec["I"], mw))
+	}
+
+	// Generic drug-like: passes Ro5 + has ring(s) + has pharmacophore feature
+	hasPharmacophore := fg.Hydroxyl+fg.Amine+fg.Carboxyl+fg.Carbonyl >= 1
+	if !scaffoldMatched && ro5Violations <= 1 && (ring5+ring6 >= 1) && hasPharmacophore {
+		subclass = "Drug-like Small Molecule"
+		scaffoldMatched = true
+		addR(fmt.Sprintf("Ro5 violations=%d, rings=%d, pharmacophore present, MW=%.0f",
+			ro5Violations, ring5+ring6, mw))
+	}
+
+	if !scaffoldMatched {
+		return "", nil, false
+	}
+
+	addR(fmt.Sprintf("Lipinski Ro5: MW=%.0f HBD=%d HBA=%d logP≈%.1f (violations=%d)",
+		mw, hbd, hba, logPest, ro5Violations))
+	if veberOK {
+		addR(fmt.Sprintf("Veber rules: RotBonds=%d TPSA≈%.0fÅ² (oral bioavailability likely)",
+			rotBonds, tpsa))
+	} else {
+		addR(fmt.Sprintf("Veber rules: RotBonds=%d TPSA≈%.0fÅ² (may have bioavailability issues)",
+			rotBonds, tpsa))
+	}
+
+	return subclass, reasons, true
+}
+
+// lipoLogP is a rough fragment-based logP estimate (Wildman-Crippen inspired).
+// Not a substitute for RDKit, but good enough for drug-likeness screening.
+func lipoLogP(m *Molecule, C, N, O, S int, ring5, ring6 int) float64 {
+	// Each aromatic ring contributes ~1.5 to logP
+	// Each aliphatic C ~0.5, each O −1.0, each N −1.0, each S +0.5
+	aromaticRings := ring5 + ring6
+	logP := float64(C)*0.35 +
+		float64(aromaticRings)*0.8 +
+		float64(O)*(-1.0) +
+		float64(N)*(-0.8) +
+		float64(S)*0.5
+	// Halogens
+	ec := m.elementCounts()
+	logP += float64(ec["F"])*0.14
+	logP += float64(ec["Cl"])*0.60
+	logP += float64(ec["Br"])*0.88
+	logP += float64(ec["I"])*1.35
+	return logP
+}
+
+// countRotatableBonds counts single bonds not in rings and not to H,
+// excluding terminal bonds (e.g. C=O, C–OH counted only once).
+func countRotatableBonds(m *Molecule) int {
+	rings := m.findRings()
+	inRing := atomsInRings(rings)
+	count := 0
+	for _, b := range m.Bonds {
+		if b.BondType != 1 {
+			continue // only single bonds rotate
+		}
+		if inRing[b.Atom1] && inRing[b.Atom2] {
+			continue // ring bond
+		}
+		a1 := m.atomByIndex(b.Atom1)
+		a2 := m.atomByIndex(b.Atom2)
+		if a1 == nil || a2 == nil {
+			continue
+		}
+		if a1.Symbol == "H" || a2.Symbol == "H" {
+			continue // not a rotatable bond
+		}
+		count++
+	}
+	return count
+}
+
+// estimateTPSA estimates Topological Polar Surface Area from N and O counts
+// using a simplified version of Ertl's method.
+func estimateTPSA(N, O int, fg FuncGroups) float64 {
+	// Average contributions per atom type (Å²):
+	// –OH: 20.2, =O: 17.1, –NH2: 26.0, –NH–: 17.8, =N–: 12.9, –O–: 9.2
+	tpsa := float64(fg.Hydroxyl)*20.2 +
+		float64(fg.Amine)*24.0 +
+		float64(fg.Carbonyl-fg.Carboxyl)*17.1 +
+		float64(fg.Carboxyl)*37.3 + // –COOH = C=O + O–H
+		float64(fg.AmideBond)*29.1  // amide N+O
+	// Remaining heteroatoms at a reduced contribution
+	remO := float64(O) - float64(fg.Hydroxyl) - float64(fg.Carbonyl) - float64(fg.Carboxyl)
+	remN := float64(N) - float64(fg.Amine) - float64(fg.AromaticN)
+	if remO > 0 { tpsa += remO * 9.2 }
+	if remN > 0 { tpsa += remN * 12.9 }
+	if fg.AromaticN > 0 { tpsa += float64(fg.AromaticN) * 12.9 }
+	if tpsa < 0 { tpsa = 0 }
+	return tpsa
 }
 
 // Ester is a helper that counts ester bonds (C-O-C=O pattern)
@@ -715,32 +978,35 @@ func metalName(ec map[string]int) string {
 
 // hasLongCarbonChain checks if there's a carbon chain of at least minLen
 func hasLongCarbonChain(mol *Molecule, adj map[int][]int, minLen int) bool {
-	// BFS/DFS to find longest C-only path
-	var dfs func(node, parent, depth int) int
-	dfs = func(node, parent, depth int) int {
+	// DFS with explicit visited set to handle rings correctly.
+	visited := make(map[int]bool, len(mol.Atoms))
+	var dfs func(node, depth int) int
+	dfs = func(node, depth int) int {
 		atom := mol.atomByIndex(node)
 		if atom == nil || atom.Symbol != "C" {
-			return depth
+			return depth - 1
 		}
+		visited[node] = true
 		maxDepth := depth
 		for _, nb := range adj[node] {
-			if nb != parent {
+			if !visited[nb] {
 				nbAtom := mol.atomByIndex(nb)
 				if nbAtom != nil && nbAtom.Symbol == "C" {
-					d := dfs(nb, node, depth+1)
+					d := dfs(nb, depth+1)
 					if d > maxDepth {
 						maxDepth = d
 					}
 				}
 			}
 		}
+		visited[node] = false // backtrack
 		return maxDepth
 	}
 
 	for _, a := range mol.Atoms {
 		if a.Symbol == "C" {
-			length := dfs(a.Index, -1, 1)
-			if length >= minLen {
+			for k := range visited { delete(visited, k) }
+			if dfs(a.Index, 1) >= minLen {
 				return true
 			}
 		}
